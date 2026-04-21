@@ -14,27 +14,27 @@ class ANPR:
 
         pytesseract.pytesseract.tesseract_cmd = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
 
-        # performance
-        self.frame_skip = 3
+        # performance (balanced)
+        self.frame_skip = 2
         self.frame_count = 0
 
         # plate handling
         self.current_plate = None
+        self.display_plate = None
+
         self.verify_buffer = []
-        self.buffer_size = 5   # 🔥 slightly increased for better accuracy
+        self.buffer_size = 4
 
         # lock system
         self.plate_locked = False
         self.locked_plate = None
-        self.missed_frames = 0
-        self.max_missed = 10
 
         # DB control
         self.last_saved = ""
         self.last_saved_time = 0
         self.cooldown = 5
 
-        DB_URL = "Your_Db_Url"
+        DB_URL = "postgresql://neondb_owner:npg_T8bhfCs5tZeI@ep-red-mode-amjsx3r0.c-5.us-east-1.aws.neon.tech/neondb?sslmode=require"
 
         self.db_pool = psycopg2.pool.SimpleConnectionPool(
             1, 5,
@@ -42,21 +42,18 @@ class ANPR:
             sslmode="require"
         )
 
-        print("✅ DB Connected")
+        print("✅ Stable ANPR Ready")
 
     # ---------------- DB ----------------
     def save_to_db(self, plate):
         now = time.time()
 
         if plate == self.last_saved and (now - self.last_saved_time < self.cooldown):
-            return
-
-        print("🔥 SAVING:", plate)
+            return False
 
         conn = self.db_pool.getconn()
         try:
             cur = conn.cursor()
-
             cur.execute(
                 """
                 INSERT INTO plates (plate_text)
@@ -65,26 +62,33 @@ class ANPR:
                 """,
                 (plate,)
             )
-
             conn.commit()
 
             self.last_saved = plate
             self.last_saved_time = now
 
-            print("💾 Saved to DB:", plate)
+            print("💾 Saved:", plate)
+            return True
 
         except Exception as e:
             print("❌ DB Error:", e)
+            return False
 
         finally:
             self.db_pool.putconn(conn)
+
+    # ---------------- RESET ----------------
+    def reset(self):
+        print("🔄 Ready for next vehicle")
+        self.verify_buffer.clear()
+        self.plate_locked = False
+        self.locked_plate = None
 
     # ---------------- TEXT ----------------
     def normalize(self, text):
         text = text.upper()
         text = re.sub(r'[^A-Z0-9]', '', text)
 
-        # OCR corrections
         text = text.replace("O", "0")
         text = text.replace("I", "1")
         text = text.replace("Z", "2")
@@ -97,28 +101,27 @@ class ANPR:
         match = re.search(pattern, text)
         return match.group(0) if match else None
 
-    # 🔥 improved similarity
     def is_similar(self, a, b):
         if not a or not b:
             return False
-
         matches = sum(1 for x, y in zip(a, b) if x == y)
-        similarity = matches / max(len(a), len(b))
+        return matches / max(len(a), len(b)) > 0.6
 
-        return similarity > 0.6
+    def is_different(self, a, b):
+        if not a or not b:
+            return True
+        matches = sum(1 for x, y in zip(a, b) if x == y)
+        return matches / max(len(a), len(b)) < 0.4
 
     # ---------------- OCR ----------------
     def extract_text(self, roi):
         if roi.size == 0:
             return ""
 
-        roi = cv2.resize(roi, None, fx=3, fy=3)
+        roi = cv2.resize(roi, None, fx=2.5, fy=2.5)
 
         gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
-
-        # 🔥 strong enhancement pipeline
         gray = cv2.bilateralFilter(gray, 11, 17, 17)
-        gray = cv2.equalizeHist(gray)
 
         _, thresh = cv2.threshold(
             gray, 0, 255,
@@ -133,27 +136,26 @@ class ANPR:
         return text.strip()
 
     # ---------------- VERIFY ----------------
-    def verify_and_save(self, text):
-        self.verify_buffer.append(text)
+    def verify_and_save(self, plate):
+        self.verify_buffer.append(plate)
 
         if len(self.verify_buffer) > self.buffer_size:
             self.verify_buffer.pop(0)
 
         counter = Counter(self.verify_buffer)
-        plate, count = counter.most_common(1)[0]
+        best_plate, count = counter.most_common(1)[0]
 
         print("🧠 Buffer:", self.verify_buffer)
-        print("📊 Best:", plate, count)
 
-        # 🔥 stronger confirmation
+        # simple and stable rule
         if count >= 2:
-            if self.is_similar(plate, self.last_saved):
-                print("⚠️ Similar ignored:", plate)
+            if self.is_similar(best_plate, self.last_saved):
                 return
 
-            print("🔥 CONFIRMED:", plate)
-            self.save_to_db(plate)
-            self.verify_buffer.clear()
+            print("🔥 CONFIRMED:", best_plate)
+
+            if self.save_to_db(best_plate):
+                self.reset()
 
     # ---------------- MAIN ----------------
     def run(self, ip_url):
@@ -163,7 +165,7 @@ class ANPR:
             print("❌ Camera not opened")
             return
 
-        print("🚀 HIGH ACCURACY ANPR RUNNING")
+        print("🚀 STABLE ANPR RUNNING")
 
         while True:
             ret, frame = cap.read()
@@ -174,7 +176,6 @@ class ANPR:
             display = frame.copy()
 
             self.frame_count += 1
-            plate_detected = False
 
             if self.frame_count % self.frame_skip == 0:
                 results = self.model.predict(frame, conf=0.4, verbose=False)
@@ -191,41 +192,29 @@ class ANPR:
                         plate = self.extract_valid_plate(text)
 
                         if plate:
-                            plate_detected = True
+                            # ⚡ instant display
+                            self.display_plate = plate
+                            print("⚡ Instant:", plate)
 
+                            # 🔒 lock / switch
                             if not self.plate_locked:
-                                print("⚡ New Plate:", plate)
-
-                                self.current_plate = plate
                                 self.locked_plate = plate
                                 self.plate_locked = True
 
-                                self.verify_and_save(plate)
+                            elif self.is_different(plate, self.locked_plate):
+                                print("🚗 New vehicle:", plate)
+                                self.locked_plate = plate
+                                self.verify_buffer.clear()
 
-                            # 🔥 allow similar matches
-                            elif self.is_similar(plate, self.locked_plate):
-                                print("🔁 Similar detected:", plate)
+                            # 🎯 verify
+                            if self.is_similar(plate, self.locked_plate):
                                 self.verify_and_save(plate)
 
                         cv2.rectangle(display, (x1,y1),(x2,y2),(0,255,0),2)
 
-            # unlock logic
-            if self.plate_locked:
-                if plate_detected:
-                    self.missed_frames = 0
-                else:
-                    self.missed_frames += 1
-
-                if self.missed_frames > self.max_missed:
-                    print("🔄 Ready for next vehicle")
-                    self.plate_locked = False
-                    self.locked_plate = None
-                    self.current_plate = None
-                    self.verify_buffer.clear()
-
             # display
-            if self.current_plate:
-                cv2.putText(display, self.current_plate, (20,40),
+            if self.display_plate:
+                cv2.putText(display, self.display_plate, (20,40),
                             cv2.FONT_HERSHEY_SIMPLEX, 1, (0,255,0), 2)
 
             cv2.imshow("ANPR", display)
@@ -237,10 +226,8 @@ class ANPR:
         cv2.destroyAllWindows()
 
 
-# ---------------- RUN ----------------
 if __name__ == "__main__":
-    ip_camera_url = "http://YOUR_IP:8080/video"
+    ip_camera_url = "http://172.20.50.202:8080/video"
 
     anpr = ANPR("anpr_best.pt")
     anpr.run(ip_camera_url)
-
